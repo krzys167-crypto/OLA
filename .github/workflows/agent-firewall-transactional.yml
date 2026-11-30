@@ -1,0 +1,56 @@
+name: Agent Firewall Transactional Gate
+
+on:
+  push:
+    branches: [main, feat/aurora-unified-workspace-20261130]
+    paths:
+      - 'app/agent_firewall*.py'
+      - 'app/firewall_*.py'
+      - 'app/evidence_v4.py'
+      - 'app/approval_contract_v1.py'
+      - 'tests/test_agent_firewall*.py'
+      - 'tests/firewall_approval_helpers.py'
+      - 'tests/conftest.py'
+      - 'requirements.txt'
+      - '.github/workflows/agent-firewall-transactional.yml'
+  pull_request:
+    paths:
+      - 'app/agent_firewall*.py'
+      - 'app/firewall_*.py'
+      - 'tests/test_agent_firewall*.py'
+      - 'tests/firewall_approval_helpers.py'
+      - 'tests/conftest.py'
+      - 'requirements.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  exact-source-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -r requirements.txt
+      - run: python -m pip check
+      - name: Transaction, restart, signed approval and fail-closed tests
+        env:
+          OLA_AGENT_FIREWALL_DATABASE_URL: sqlite:///./agent-firewall-ci.db
+          OLA_SOURCE_COMMIT: ${{ github.sha }}
+        run: >-
+          python -m pytest -q
+          tests/test_agent_firewall_process_restart.py
+          tests/test_agent_firewall_transaction_rollback.py
+          tests/test_agent_firewall_e2e.py
+          tests/test_agent_firewall_fail_closed.py
+      - name: Full test suite
+        env:
+          OLA_AGENT_FIREWALL_DATABASE_URL: sqlite:///./agent-firewall-full-ci.db
+          OLA_SOURCE_COMMIT: ${{ github.sha }}
+        run: python -m pytest -q
