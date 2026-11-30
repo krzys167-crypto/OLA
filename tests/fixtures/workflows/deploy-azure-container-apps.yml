@@ -1,0 +1,34 @@
+name: OLA Azure Container Apps Production
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        required: true
+        type: string
+permissions: {}
+jobs:
+  predeploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      - run: |
+          set -euo pipefail
+          test "$SOURCE_SHA" = "$main_sha"
+          echo final-production
+  deploy:
+    needs: predeploy
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: azure/login@v2
+      - id: deploy
+        run: echo deploy
+      - id: readiness
+        run: curl -fsS https://<scrubbed-url-domain>/readyz
+      - name: Roll back traffic after failed readiness
+        if: failure() && steps.deploy.outcome == 'success'
+        run: bash scripts/azure_rollback.sh
+      - run: echo evidence > deployment-evidence.txt
