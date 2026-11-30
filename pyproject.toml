@@ -15,6 +15,11 @@ dev = ["pytest>=9.0.3,<10", "httpx>=0.27,<1"]
 [tool.setuptools]
 py-modules = ["evidence_graph"]
 
+[tool.alembic]
+script_location = "%(here)s/alembic"
+prepend_sys_path = ["."]
+path_separator = "os"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
