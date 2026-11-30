@@ -8,6 +8,7 @@ from threading import RLock
 from typing import Any, Callable
 
 from sqlalchemy import String, Text, create_engine, delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 
@@ -29,10 +30,7 @@ class FirewallNonceRow(StateBase):
 
 class SqlMapping(MutableMapping[str, Any]):
     def __init__(self, sessions: sessionmaker[Session], namespace: str, encode: Callable[[Any], Any], decode: Callable[[Any], Any]):
-        self.sessions = sessions
-        self.namespace = namespace
-        self.encode = encode
-        self.decode = decode
+        self.sessions, self.namespace, self.encode, self.decode = sessions, namespace, encode, decode
 
     def __getitem__(self, key: str) -> Any:
         with self.sessions() as session:
@@ -72,38 +70,24 @@ class SqlMapping(MutableMapping[str, Any]):
 
 
 class SqlNonceSet(MutableSet[str]):
-    def __init__(self, sessions: sessionmaker[Session]):
-        self.sessions = sessions
-
+    def __init__(self, sessions: sessionmaker[Session]): self.sessions = sessions
     def __contains__(self, value: object) -> bool:
-        if not isinstance(value, str):
-            return False
-        with self.sessions() as session:
-            return session.get(FirewallNonceRow, value) is not None
-
+        if not isinstance(value, str): return False
+        with self.sessions() as session: return session.get(FirewallNonceRow, value) is not None
     def __iter__(self) -> Iterator[str]:
-        with self.sessions() as session:
-            values = session.scalars(select(FirewallNonceRow.nonce)).all()
+        with self.sessions() as session: values = session.scalars(select(FirewallNonceRow.nonce)).all()
         return iter(values)
-
     def __len__(self) -> int:
-        with self.sessions() as session:
-            return len(session.scalars(select(FirewallNonceRow.nonce)).all())
-
+        with self.sessions() as session: return len(session.scalars(select(FirewallNonceRow.nonce)).all())
     def add(self, value: str) -> None:
         with self.sessions.begin() as session:
-            if session.get(FirewallNonceRow, value) is None:
-                session.add(FirewallNonceRow(nonce=value))
-
+            if session.get(FirewallNonceRow, value) is None: session.add(FirewallNonceRow(nonce=value))
     def discard(self, value: str) -> None:
         with self.sessions.begin() as session:
             row = session.get(FirewallNonceRow, value)
-            if row is not None:
-                session.delete(row)
-
+            if row is not None: session.delete(row)
     def clear(self) -> None:
-        with self.sessions.begin() as session:
-            session.execute(delete(FirewallNonceRow))
+        with self.sessions.begin() as session: session.execute(delete(FirewallNonceRow))
 
 
 class SqlAlchemyFirewallStore:
@@ -120,14 +104,35 @@ class SqlAlchemyFirewallStore:
         self.evidence = SqlMapping(self.sessions, "evidence", identity, identity)
         self.executions = SqlMapping(self.sessions, "executions", identity, identity)
         self.consumed_nonces = SqlNonceSet(self.sessions)
+        self.fail_atomic_approval_for_test = False
+
+    @staticmethod
+    def _upsert_state(session: Session, namespace: str, item_key: str, value: Any) -> None:
+        encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        row = session.get(FirewallStateRow, (namespace, item_key))
+        if row is None:
+            session.add(FirewallStateRow(namespace=namespace, item_key=item_key, value_json=encoded))
+        else:
+            row.value_json = encoded
+
+    def commit_approval_atomic(self, *, request_id: str, decision: Any, evidence_id: str, evidence: dict[str, Any], nonce: str) -> None:
+        """Persist decision, Evidence and consumed nonce in one DB transaction."""
+        with self.lock:
+            try:
+                with self.sessions.begin() as session:
+                    if session.get(FirewallNonceRow, nonce) is not None:
+                        raise ValueError("approval nonce already consumed")
+                    session.add(FirewallNonceRow(nonce=nonce))
+                    self._upsert_state(session, "evidence", evidence_id, evidence)
+                    if self.fail_atomic_approval_for_test:
+                        raise RuntimeError("injected atomic approval failure")
+                    self._upsert_state(session, "decisions", request_id, decision.model_dump(mode="json"))
+            except IntegrityError as exc:
+                raise ValueError("approval nonce already consumed") from exc
 
     def reset(self) -> None:
         with self.lock:
-            self.requests.clear()
-            self.decisions.clear()
-            self.evidence.clear()
-            self.executions.clear()
-            self.consumed_nonces.clear()
+            self.requests.clear(); self.decisions.clear(); self.evidence.clear(); self.executions.clear(); self.consumed_nonces.clear()
 
 
 def configured_database_url() -> str:
