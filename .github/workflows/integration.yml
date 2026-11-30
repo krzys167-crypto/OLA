@@ -1,0 +1,163 @@
+name: OLA Production Integration Gate
+run-name: OLA integration gate for ${{ inputs.expected_sha || github.sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Full commit SHA to test
+        required: true
+        type: string
+  pull_request:
+    paths: ['app/**','alembic/**','tests/**','scripts/**','schemas/**','requirements*.txt','requirements*.lock','.github/workflows/integration.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ola-production-gate-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  POSTGRES_USER: ola
+  POSTGRES_PASSWORD: ola-ci-only
+  POSTGRES_DB: ola_test
+  DATABASE_URL: postgresql+psycopg://ola:ola-ci-only@localhost:5432/ola_test
+  OLA_AGENT_FIREWALL_DATABASE_URL: postgresql+psycopg://ola:ola-ci-only@localhost:5432/ola_test
+  OLA_AGENT_FIREWALL_POSTGRES_TEST_URL: postgresql+psycopg://ola:ola-ci-only@localhost:5432/ola_test
+  OLA_NONCE_LOAD_WORKERS: '32'
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: ola
+          POSTGRES_PASSWORD: ola-ci-only
+          POSTGRES_DB: ola_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U ola -d ola_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.expected_sha || github.sha }}
+          fetch-depth: 1
+      - name: Verify exact SHA
+        id: source
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "$ACTUAL_SHA" = "$EXPECTED_SHA"
+          mkdir -p backup
+          printf '{"expected_sha":"%s","checkout_sha":"%s","verified":true}\n' "$EXPECTED_SHA" "$ACTUAL_SHA" > exact-source-record.json
+          echo "sha=$ACTUAL_SHA" >> "$GITHUB_OUTPUT"
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-test.lock
+      - name: Install locked dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-test.lock
+          python -m pip check
+          python -m pip freeze --all > backup/pip-freeze.txt
+      - name: Verify PostgreSQL 17
+        env: {PGPASSWORD: '${{ env.POSTGRES_PASSWORD }}'}
+        run: |
+          pg_isready -h localhost -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+          VERSION="$(psql -h localhost -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc 'SHOW server_version;')"
+          case "$VERSION" in 17|17.*) ;; *) exit 1 ;; esac
+          echo "$VERSION" > backup/postgres-version.txt
+      - name: Migration gate
+        run: |
+          alembic heads > backup/alembic-heads.txt
+          test "$(wc -l < backup/alembic-heads.txt | tr -d ' ')" -eq 1
+          alembic upgrade head
+          alembic current --check-heads > backup/alembic-current-before.txt
+          alembic check
+          python -m pytest -q tests/test_agent_firewall_migration.py
+      - name: Seed and capture State A
+        run: |
+          python scripts/seed_restore_fixture.py --database-url "$DATABASE_URL" --output backup/seed-report.json
+          python scripts/restore_gate.py capture --database-url "$DATABASE_URL" --output backup/state-before.json
+          python scripts/restore_gate.py evidence --state backup/state-before.json --output backup/evidence-before.json
+      - name: Create custom backup
+        env: {PGPASSWORD: '${{ env.POSTGRES_PASSWORD }}', SOURCE_SHA: '${{ steps.source.outputs.sha }}'}
+        run: |
+          DUMP="backup/ola-pg17-${SOURCE_SHA}-$(date -u +%Y%m%dT%H%M%SZ).dump"
+          pg_dump -h localhost -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc --file "$DUMP"
+          test -s "$DUMP"
+          pg_restore --list "$DUMP" > backup/archive-list.txt
+          sha256sum "$DUMP" > "${DUMP}.sha256"
+          echo "$DUMP" > backup/dump-path.txt
+      - name: Restore into verified clean database
+        env: {PGPASSWORD: '${{ env.POSTGRES_PASSWORD }}'}
+        run: |
+          set -euo pipefail
+          test "$POSTGRES_DB" = ola_test
+          DUMP="$(cat backup/dump-path.txt)"
+          sha256sum --check "${DUMP}.sha256"
+          dropdb -h localhost -U "$POSTGRES_USER" --if-exists "$POSTGRES_DB"
+          createdb -h localhost -U "$POSTGRES_USER" "$POSTGRES_DB"
+          test "$(psql -h localhost -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema');")" -eq 0
+          set +e
+          pg_restore -h localhost -U "$POSTGRES_USER" -d "$POSTGRES_DB" --exit-on-error --no-owner --no-privileges "$DUMP" > backup/restore.log 2>&1
+          CODE=$?
+          set -e
+          printf '{"exit_code":%s,"completed":%s,"target_was_clean":true}\n' "$CODE" "$([ "$CODE" -eq 0 ] && echo true || echo false)" > backup/restore-report.json
+          test "$CODE" -eq 0
+      - name: State B and Evidence recovery
+        run: |
+          alembic current --check-heads > backup/alembic-current-after.txt
+          diff -u backup/alembic-current-before.txt backup/alembic-current-after.txt
+          python scripts/restore_gate.py capture --database-url "$DATABASE_URL" --output backup/state-after.json
+          python scripts/restore_gate.py evidence --state backup/state-after.json --output backup/evidence-after.json
+          python scripts/restore_gate.py compare backup/state-before.json backup/state-after.json --report backup/state-comparison.json
+          python scripts/restore_gate.py verify-evidence --before backup/evidence-before.json --after backup/evidence-after.json --report backup/evidence-v4-report.json
+      - name: Consumed nonce recovery
+        env: {OLA_NONCE_METRICS_PATH: backup/nonce-replay-report.json}
+        run: python -m pytest -q tests/test_consumed_nonce_after_restore.py
+      - name: New nonce concurrency
+        env: {OLA_NONCE_METRICS_PATH: backup/nonce-new-report.json}
+        run: python -m pytest -q tests/test_agent_firewall_postgres_nonce_load.py
+      - name: UTC gate
+        run: python scripts/restore_gate.py time --database-url "$DATABASE_URL" --max-delta-ms 500 --report backup/time-gate-report.json
+      - name: Rollback restart and full suite
+        run: |
+          python -m pytest -q tests/test_agent_firewall_transaction_rollback.py tests/test_agent_firewall_process_restart.py
+          set +e
+          python -m pytest -q --junitxml=backup/junit.xml
+          CODE=$?
+          set -e
+          printf '{"exit_code":%s,"passed":%s}\n' "$CODE" "$([ "$CODE" -eq 0 ] && echo true || echo false)" > full-suite-result.json
+          test "$CODE" -eq 0
+      - name: Build and validate manifest
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha || github.sha }}
+          CHECKOUT_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          python scripts/build_backup_manifest.py --evidence-root backup --expected-sha "$EXPECTED_SHA" --checkout-sha "$CHECKOUT_SHA" --repository "$GITHUB_REPOSITORY" --output backup/backup-manifest.json
+          python scripts/validate_backup_manifest.py backup/backup-manifest.json --schema schemas/backup-manifest.schema.json --expected-sha "$EXPECTED_SHA" --evidence-root backup
+          sha256sum backup/backup-manifest.json > backup/backup-manifest.json.sha256
+      - name: Upload Evidence Pack
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ola-evidence-${{ steps.source.outputs.sha || github.sha }}
+          path: |
+            backup/
+            full-suite-result.json
+            exact-source-record.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: GO candidate only
+        run: echo 'All mandatory gates passed. Separate Human Gate approval remains required.'
