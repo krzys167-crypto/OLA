@@ -45,3 +45,34 @@ jobs:
 
       - name: Run offline signed-approval contract tests
         run: PYTHONPATH=. pytest -q contract_tests
+
+      - name: Package complete source snapshot for exact candidate SHA
+        if: always()
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "${{ github.event.pull_request.number }}" ]; then
+            git fetch --no-tags --depth=1 origin "refs/pull/${{ github.event.pull_request.number }}/head"
+          fi
+          git cat-file -e "${SOURCE_SHA}^{commit}"
+          archive="ola-source-${SOURCE_SHA}.tar.gz"
+          git archive --format=tar.gz --prefix=OLA/ "${SOURCE_SHA}" > "${archive}"
+          sha256sum "${archive}" > "${archive}.sha256"
+          printf 'SOURCE_SHA=%s\n' "${SOURCE_SHA}" > source-provenance.txt
+          sha256sum source-provenance.txt >> "${archive}.sha256"
+          test -s "${archive}"
+          echo "SOURCE_SNAPSHOT_SHA=${SOURCE_SHA}"
+          cat "${archive}.sha256"
+
+      - name: Upload complete source snapshot
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ola-full-source-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            ola-source-*.tar.gz
+            ola-source-*.tar.gz.sha256
+            source-provenance.txt
+          retention-days: 7
+          if-no-files-found: error
